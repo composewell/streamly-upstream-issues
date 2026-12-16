@@ -21,7 +21,10 @@ for ghc in "$@"; do
         [ $alloc = graph ] && flags=-fregs-graph
         out=$base/$ver-$alloc
         mkdir -p "$out"
-        "$ghc" -O2 $flags -rtsopts -fforce-recomp \
+        # Align jumps to avoid the Skylake/Cascade Lake JCC erratum penalty,
+        # which otherwise makes the time depend on the code addresses.
+        "$ghc" -O2 $flags -opta-Wa,-mbranches-within-32B-boundaries \
+            -rtsopts -fforce-recomp \
             -ddump-simpl -ddump-asm -ddump-to-file -dsuppress-all \
             -dsuppress-uniques -outputdir "$out" -o "$out/repro" "$src" \
             +RTS -M1g -RTS > "$out/ghc.log" 2>&1 \

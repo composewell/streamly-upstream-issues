@@ -19,16 +19,17 @@ is unchanged in GHC HEAD (checked 2026-09).
 ```
 
 The script builds `Repro.hs` with each compiler given, with the default
-allocator and with `-fregs-graph`. It prints the mutator time of 2 * 10^8
+allocator and with `-fregs-graph`, and with
+`-opta-Wa,-mbranches-within-32B-boundaries` (see Timing below). It prints the mutator time of 2 * 10^8
 iterations and the number of instructions in `$wrun` that access `%rsp`;
 `$wrun` contains the whole loop. The Core and the assembly of each build are
 written to `build/<version>-<allocator>/`.
 
 ```
-9.10.3   linear  ..., %rsp accesses in $wrun: 4
-9.10.3   graph   ..., %rsp accesses in $wrun: 0
-9.14.1   linear  ..., %rsp accesses in $wrun: 4
-9.14.1   graph   ..., %rsp accesses in $wrun: 0
+9.10.3   linear  MUT 0.654s, %rsp accesses in $wrun: 4
+9.10.3   graph   MUT 0.386s, %rsp accesses in $wrun: 0
+9.14.1   linear  MUT 0.798s, %rsp accesses in $wrun: 4
+9.14.1   graph   MUT 0.399s, %rsp accesses in $wrun: 0
 ```
 
 ## The loop
@@ -134,9 +135,21 @@ the next through a stack slot twice per iteration. Reordering the fields of
 the new state changes the cycle from a swap to a rotation of three
 registers, still through a stack slot, and does not change the time.
 
-## Timing in Repro.hs
+## Timing
 
-The time of `Repro.hs` depends on the code layout and on the load of the
-machine. The 9.10.3 and 9.14.1 linear builds execute the same instructions
-at different addresses. They have taken from 0.67 s to 1.8 s on a 2-core
-Xeon Platinum 8259CL VM, while another process was running.
+Minimum and median mutator time of 7 runs of 2 * 10^8 iterations, on an
+idle 2-core Xeon Platinum 8259CL (Cascade Lake) VM:
+
+| GHC | linear | `-fregs-graph` |
+|---|---|---|
+| 9.10.3 | 0.635 s, 0.637 s | 0.387 s, 0.393 s |
+| 9.14.1 | 0.772 s, 0.780 s | 0.384 s, 0.389 s |
+
+The linear builds are 1.65 and 2.0 times slower.
+
+Without `-opta-Wa,-mbranches-within-32B-boundaries` the time depends on the
+code addresses: builds that execute the same instructions at different
+addresses took 0.39 s and 0.77 s (`-fregs-graph`), and 0.64 s and 0.90 s
+(linear). On this CPU a jump that crosses or ends at a 32-byte boundary is
+slow (the JCC erratum microcode update), and the assembler flag pads the
+code to avoid that.
