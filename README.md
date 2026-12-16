@@ -20,8 +20,8 @@ is unchanged in GHC HEAD (checked 2026-09).
 
 The script builds `Repro.hs` with each compiler given, with the default
 allocator and with `-fregs-graph`, and with
-`-opta-Wa,-mbranches-within-32B-boundaries` (see Timing below). It prints the mutator time of 2 * 10^8
-iterations and the number of instructions in `$wrun` that access `%rsp`;
+`-opta-Wa,-mbranches-within-32B-boundaries` (see Timing below). It prints
+the mutator time of 2 * 10^8 iterations and the number of instructions in `$wrun` that access `%rsp`;
 `$wrun` contains the whole loop. The Core and the assembly of each build are
 written to `build/<version>-<allocator>/`.
 
