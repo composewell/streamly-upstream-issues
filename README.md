@@ -135,6 +135,62 @@ the next through a stack slot twice per iteration. Reordering the fields of
 the new state changes the cycle from a swap to a rotation of three
 registers, still through a stack slot, and does not change the time.
 
+## A second loop in streamly: BFS with a chunked queue
+
+`bfsUnfoldIterateUnbox`, in streamly-core at commit 5b3aeab22 of the local
+branch `tree-traversal-design-docs`, is a breadth first traversal whose
+queue of unboxed seeds is a chain of byte arrays. `streamly-bfs/BfsLambda.hs`
+runs it on a tree of two paths, in which every node has one child, and
+`streamly-bfs/build.sh` builds it with both allocators, using the
+streamly-core of `streamly-tree-fusion/tree-fusion-bench`.
+
+For every node, the loop jumps from the code that reads the next seed from
+the queue back to the code of the stream of its children. At that jump the
+linear allocator rotates seven loop values through a cycle of registers,
+with one of them in the stack slot `0x70(%rsp)`. The instructions with the
+most samples in `perf record` are in this sequence (9.10.3):
+
+```
+add    $0x2,%r9
+mov    %r9,0x70(%rsp)
+mov    %rax,%r9
+mov    %rdi,%rax
+mov    %rcx,%rdi
+mov    %rbx,%rcx
+mov    %rsi,%rbx
+mov    %r8,%rsi
+mov    0x70(%rsp),%r8
+jmp    ...
+```
+
+`$wrunChunked`, which contains the whole loop, has 32 instructions that
+access `%rsp` with the linear allocator and none with `-fregs-graph`. The
+program takes 3.5 ns per node with the linear allocator and 2.85 ns per
+node with `-fregs-graph` (minimum of 7 runs of 2 * 10^7 nodes).
+
+In the streamly benchmark suite `Data.Stream.LargeTree` (benchmark
+`bfs/unbox`, 10^6 nodes, minimum of two runs, GHC 9.10.3):
+
+| Tree                             | default (linear) | `-fregs-graph` |
+|----------------------------------|------------------|----------------|
+| complete binary                  | 3.37 ms          | 2.27 ms        |
+| two paths                        | 3.48 ms          | 2.35 ms        |
+| path with one leaf at each node  | 4.13 ms          | 2.74 ms        |
+| path with 10 leaves at each node | 1.02 ms          | 0.69 ms        |
+| complete 1000-ary                | 0.67 ms          | 0.66 ms        |
+
+On the 1000-ary tree, the loop reads a seed once for every 1000 children,
+so it rarely makes the jump. With a consumer that allocates a heap object
+for every element, `-fregs-graph` changes the time by 8 percent or less.
+
+`-fregs-graph` cannot be used as a workaround. In the same build the
+traversal that keeps the seeds in one array and copies the array when it is
+full (`bfs/unbox-realloc-4k`) takes 1.62 ms against 0.68 ms on the 1000-ary
+tree, and 1.55 ms against 0.84 ms on the path with 10 leaves at each node.
+In `streamly-bfs`, the function of that traversal, `$wrunRealloc`, has 185
+instructions that access `%rsp` with `-fregs-graph` against 114 with the
+linear allocator.
+
 ## Timing
 
 Minimum and median mutator time of 7 runs of 2 * 10^8 iterations, on an
