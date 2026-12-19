@@ -210,7 +210,14 @@ traversal that keeps the seeds in one array and copies the array when it
 is full takes 1.62 ms against 0.68 ms on the 1000-ary tree, and 1.55 ms
 against 0.84 ms on the path with 10 leaves at each node.
 
-Possibly related: #13051 (loop-aware register allocation), #8048.
+#12232 reports the same pattern in unicode-transforms with GHC 7.10.3 and
+8.0.1: an `if` that is never taken added a rotation of eight registers in a
+cycle, with one of them in the stack slot `0x90(%rsp)`, and made the loop
+70% slower. That issue reports the rotation and the moves that undo it;
+this one identifies the code that puts one value of the cycle in a stack
+slot, and has a reproducer that depends only on `base`.
+
+Possibly related: #13051 (loop-aware register allocation), #13094, #8048.
 
 ----
 
@@ -218,6 +225,7 @@ Notes before filing (not part of the issue):
 
 - Replace <repo-url> or drop that sentence; the code above is the whole
   repro.
+- After filing, add a comment on #12232 that links to this issue.
 - I did not test 9.12 or a HEAD build; only the HEAD source of
   JoinToTargets.hs (local checkout of 2026-09-30) was read.
 - The timings are from one VM without hardware counters; the store-forward
