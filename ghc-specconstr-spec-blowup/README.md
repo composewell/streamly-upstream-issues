@@ -1,0 +1,119 @@
+# SpecConstr with SPEC multiplies fused loops over nested streams
+
+`Repro.hs` depends only on `base`. It defines a small stream fusion library
+modelled on streamly: streams and unfolds with step functions, `cross`,
+`fairCross` and `interleave` of unfolds, `fairUnfoldEach`, `mapM`,
+`catMaybes`, and `fold`, whose loop `go` takes a `SPEC` argument. The folds
+search the product of two interleaved enumerations for a pair that
+satisfies a condition on `maxVal`, the argument of the fold, as the
+`equations` benchmarks of streamly do.
+
+There are two problems:
+
+1. With `SPEC`, SpecConstr makes the program of each fold over nested
+   streams 6 to 17 times larger than without `SPEC`, with GHC 9.10.3 and
+   9.14.1. The extra specializations make some folds with `cross` faster,
+   but they do not make the folds with fair interleaving faster.
+2. With GHC 9.14.1, in the fold with `cross` of two enumerations (case 1),
+   liberate case copies the loop and SpecConstr then specializes each copy.
+   After SpecConstr, the program is about 100 times larger than with GHC
+   9.10.3.
+
+In the `equations` benchmarks of streamly, problem 1 makes the module
+`Stream.Nesting.LogicUnfold` need 342 MB to compile with GHC 9.14.1. There,
+liberate case does not change the program, and SpecConstr makes it 10 to
+20 times larger.
+
+## Reproducing
+
+```
+GHCS="ghc-9.10.3 ghc-9.14.1" RUN=1000 ./repro-run.sh
+GHCS="ghc-9.10.3 ghc-9.14.1" RUN=1000 ./repro-run.sh -DNOSPEC
+```
+
+Any further arguments of `repro-run.sh` are passed to GHC. `GHCS` lists the
+compilers, and `CASES` the cases to build:
+
+| Case | Folds in the module |
+|---|---|
+| 1 | `cross` of two enumerations |
+| 2 | `cross` of two interleaved enumerations |
+| 3 | `fairCross` of two interleaved enumerations |
+| 4 | case 2, and two folds with `fairCross` |
+| 5 | `fairUnfoldEach` of an interleaved unfold over interleaved streams |
+
+The script compiles `Repro.hs` with the flags of streamly, `-O2
+-fdicts-strict -fspec-constr-recursive=16 -fmax-worker-args=16`. It prints
+the size of the program in terms before liberate case, before and after
+SpecConstr, and in the final Core, the number of specializations that
+SpecConstr creates and that remain in the final Core, and the allocation and
+maximum residency of GHC. With `RUN=N` it also links `Main.hs`, runs each
+fold 5 times with the argument `N`, and prints the shortest time. The dumps
+are in `build/<ghc>-<case>/`.
+
+`-DNOSPEC` makes the loop take `()` instead of `SPEC`, and `-DSTRICT` adds a
+bang to the argument `maxVal` of `bench1`.
+
+## Results
+
+Size after SpecConstr in terms, maximum residency of GHC, and the time of
+the fold with `N = 1000`:
+
+| Case | 9.10.3, `SPEC` | 9.10.3, no `SPEC` | 9.14.1, `SPEC` | 9.14.1, no `SPEC` |
+|---|---|---|---|---|
+| 1 | 2,270, 13 MB, 5.6 ms | 1,733, 13 MB, 10.8 ms | 235,009, 129 MB, 7.6 ms | 40,877, 33 MB, 7.5 ms |
+| 2 | 26,851, 38 MB, 39 ms | 2,664, 14 MB, 55 ms | 44,525, 46 MB, 45 ms | 2,666, 13 MB, 52 ms |
+| 3 | 19,503, 32 MB, 122 ms | 3,327, 13 MB, 119 ms | 43,056, 65 MB, 149 ms | 6,168, 14 MB, 163 ms |
+| 4 | 64,067, 51 MB | 7,528, 20 MB | 128,869, 90 MB | 13,234, 19 MB |
+| 5 | 29,259, 40 MB, 126 ms | 3,592, 15 MB, 118 ms | 41,160, 64 MB, 143 ms | 5,052, 15 MB, 110 ms |
+
+Without SpecConstr (`-fno-spec-constr`), GHC 9.14.1 compiles case 2 to
+2,184 terms, and with `N = 300` the fold takes 11 ms instead of 7 ms with
+SpecConstr and `SPEC`. So SpecConstr without `SPEC` makes the fold faster,
+and `SPEC` adds most of the code.
+
+## Problem 1: SPEC
+
+With `SPEC`, SpecConstr does not apply the limits `-fspec-constr-count` and
+`-fspec-constr-threshold`. In cases 2 to 5, it creates 86 to 660
+specializations of the loop, and most of them remain in the final program,
+for example 154 of 164 in case 2 with GHC 9.14.1. Each specialization is a
+copy of the fused loop, which contains the steps of all the nested streams.
+
+With GHC 9.14.1, `-fspec-constr-recursive=3` reduces case 2 to 6,286 terms,
+but not case 5 (32,928 terms). `-fmax-forced-spec-args=6` reduces cases 2
+to 5 to about the size without `SPEC`. However, with 8 most of the
+specializations remain, so the value that works depends on the number of
+arguments of the loop.
+
+A limit on the number of specializations that also applies with `SPEC`
+would keep the size of these programs proportional to the size of the loop.
+
+## Problem 2: liberate case with GHC 9.14.1
+
+In case 1, the fold `bench1` calls `mapM (checkPair maxVal)`, and `checkPair`
+evaluates `maxVal`, the boxed `Int` argument of `bench1`.
+
+* GHC 9.10.3 keeps `checkPair maxVal` as a local function outside the loop,
+  and the loop calls it. Liberate case does not copy the loop, even with
+  `-fliberate-case-threshold=10000`.
+* GHC 9.14.1 inlines `checkPair maxVal` into the loop, so the loop contains
+  `case maxVal of I# y -> ...`. Liberate case copies the loop so that
+  `maxVal` is evaluated outside it, which makes the program 5 times larger
+  (1,397 to 7,043 terms). SpecConstr then specializes each copy.
+
+With `-fno-liberate-case`, GHC 9.14.1 compiles case 1 to 5,844 terms after
+SpecConstr with 13 MB, and the fold takes 6.7 ms. A bang on `maxVal`
+(`-DSTRICT`) also keeps the program small (4,731 terms). However, the fold
+compiled by GHC 9.14.1 is still slower than the fold compiled by GHC 9.10.3
+(5.6 ms); this was not investigated further.
+
+In cases 2 to 5, the loop is larger than `-fliberate-case-threshold`
+(default 2000), so liberate case does not copy it. With
+`-fliberate-case-threshold=10000`, GHC 9.14.1 copies the loop of case 2,
+which grows from 2,184 to 16,311 terms, and SpecConstr then needs more than
+the 600 MB heap limit of the script.
+
+The combination of liberate case and SpecConstr also multiplies a fold loop
+in `../ghc-liberate-case-blowup`, with GHC 9.0.1 to 9.14.1. There the loop
+evaluates lazy values computed from the arguments of the fold.

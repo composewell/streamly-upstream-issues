@@ -9,6 +9,7 @@ that affects streamly, without depending on streamly where possible. Its
 | `ghc-9.14-fold-inline-regression` | GHC 9.14.1 does not inline a fold step and boxes its state |
 | `ghc-regalloc-cyclic-move` | The linear register allocator moves cyclic register shuffles at join points through a stack slot |
 | `ghc-liberate-case-blowup` | Liberate case copies of a fold loop multiply the work of SpecConstr |
+| `ghc-specconstr-spec-blowup` | With `SPEC`, SpecConstr multiplies fused loops over nested streams; GHC 9.14.1 also copies one with liberate case |
 | `fusion-plugin-join-point` | fusion-plugin does not fuse a `Fuse` type passed to a join point |
 | `ghc-local-inline-pragma-lost` | The INLINE pragma of a recursive local function without a signature is lost in an unfolding |
 
