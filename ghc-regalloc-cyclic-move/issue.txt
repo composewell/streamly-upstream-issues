@@ -1,0 +1,238 @@
+Title: NCG linear allocator moves cyclic register shuffles at join points through a stack slot
+
+---
+
+## Summary
+
+On x86-64, when a jump to a join point needs a cyclic set of register
+moves (for example, swap `rax` and `rdi`), the linear register allocator
+stores one register to a stack slot and loads it back after the other
+moves, even when other registers are free. In a loop made of two join
+points that jump to each other, this puts a store-to-load forward on a
+loop-carried value at every iteration. With `-fregs-graph` the same loop
+uses no stack slot and runs 1.65x (9.10.3) to 2.0x (9.14.1) faster.
+
+Seen with GHC 9.10.3 and 9.14.1. The code responsible is unchanged in
+HEAD.
+
+## Reproducer
+
+Depends only on `base`. A repo with a script that builds it with each
+allocator: <repo-url>
+
+```haskell
+{-# LANGUAGE BangPatterns #-}
+
+import System.Environment (getArgs)
+
+data L = Nil | Cons !Int L
+
+{-# NOINLINE run #-}
+run :: Int -> L -> Int -> (L, Int)
+run !limit !xs0 !a0 =
+    -- The goB entry is not taken at run time (a0 = 0); it determines the
+    -- registers that the allocator assigns to the arguments of goB.
+    if a0 > 100 then goB a0 xs0 0 else goA xs0 Nil 0 a0
+
+    where
+
+    -- Without NOINLINE GHC inlines goA into goB and the loop has one join
+    -- point.
+    {-# NOINLINE goA #-}
+    goA xs r !a !n =
+        case r of
+            Nil -> goB a xs n
+            Cons y ys -> goA xs ys (a + y) n
+
+    goB !a xs !n =
+        let a1 = a + 2
+         in if a1 < limit
+            then goA xs Nil a1 (n + 1)
+            else case xs of
+                Nil -> (xs, n)
+                Cons y ys -> goB y ys n
+
+main :: IO ()
+main = do
+    [s] <- getArgs
+    case run (read s) (Cons 1 Nil) 0 of
+        (_, n) -> print n
+```
+
+Build and run:
+
+```
+ghc -O2 -opta-Wa,-mbranches-within-32B-boundaries Repro.hs
+./Repro 400000000 +RTS -s
+```
+
+## Generated code
+
+The Core of the loop is two join points whose arguments are in a different
+order:
+
+```
+joinrec {
+  $wgoA xs r ww2 ww3
+    = case r of {
+        Nil -> jump $wgoB ww2 xs ww3;
+        Cons bx ys -> jump $wgoA xs ys (+# ww2 bx) ww3
+      };
+  $wgoB ww2 xs ww3
+    = let { a1 = +# ww2 2# } in
+      case <# a1 ww of {
+        __DEFAULT -> case xs of { ... };
+        1# -> jump $wgoA xs Nil a1 (+# ww3 1#)
+      }; }
+```
+
+The instructions executed on every iteration with the default allocator
+(9.14.1; 9.10.3 emits the same instructions; labels added):
+
+```
+goA:  mov    %rbx,%rcx              # r: test the tag for Nil
+      and    $0x7,%ecx
+      cmp    $0x1,%rcx
+      je     goA_nil
+goB:  lea    0x2(%rdi),%rbx         # a1 = a + 2
+      cmp    %r14,%rbx              # a1 < limit
+      jl     goB_loop
+goA_nil:                            # jump to goB: swap rax and rdi
+      mov    %rax,0x40(%rsp)
+      mov    %rdi,%rax
+      mov    0x40(%rsp),%rdi
+      jmp    goB
+goB_loop:                           # jump to goA
+      lea    0x1(%rax),%rdi         # n + 1
+      lea    Nil_closure+1,%rax
+      mov    %rax,0x48(%rsp)        # rotate: Nil to rbx, a1 to rax
+      mov    %rbx,%rax
+      mov    0x48(%rsp),%rbx
+      jmp    goA
+```
+
+The value `a` goes through `0x40(%rsp)` on every iteration (`rax` in
+`goA`, `rdi` in `goB`, `rbx` after the add, then `rax` again). With
+`-fregs-graph` the loop is 10 instructions and has no memory access:
+
+```
+goB:  add    $0x2,%rdi
+      cmp    %r14,%rdi
+      jl     goB_loop
+goB_loop:
+      inc    %rcx
+      lea    Nil_closure+1,%rax
+      jmp    goA
+goA:  mov    %rax,%rbx
+      and    $0x7,%ebx
+      cmp    $0x1,%rbx
+      je     goB
+```
+
+## Timing
+
+Minimum and median mutator time of 7 runs of 2 * 10^8 iterations, idle
+Xeon Platinum 8259CL (Cascade Lake), all builds with
+`-O2 -opta-Wa,-mbranches-within-32B-boundaries`:
+
+| GHC    | default (linear)  | `-fregs-graph`    |
+|--------|-------------------|-------------------|
+| 9.10.3 | 0.635 s, 0.637 s  | 0.387 s, 0.393 s  |
+| 9.14.1 | 0.772 s, 0.780 s  | 0.384 s, 0.389 s  |
+
+Without the assembler flag the times depend on code addresses (the JCC
+erratum on this CPU): builds with identical instructions at different
+addresses differed by up to 2x, which hid the effect.
+
+## Cause
+
+`handleComponent` in `GHC.CmmToAsm.Reg.Linear.JoinToTargets` handles a
+cyclic SCC of moves by spilling:
+
+```haskell
+-- Handle some cyclic moves.
+--      This can happen if we have two regs that need to be swapped.
+--      ...
+--      To avoid needing temp register, we just spill all the source regs, then
+--      reaload them into their destination regs.
+```
+
+It could instead break the cycle with a register that is free at that
+point, or with `xchg reg, reg` on x86, which needs no temporary.
+
+## Effect in a real program
+
+Found in streamly, in the tree traversal `wideDfsUnfoldIterate`. A change
+that split one stream state into two turned its hot loop into two join
+points like the ones above. The loop executes 22 instructions per node
+before and after the change, and does not allocate. On 2 * 10^7 nodes with
+9.10.3, it went from 33 ms to 52 ms; with `-fregs-graph` it takes 22 ms.
+Reordering the fields of the new state turned the swap into a three
+register rotation, still through a stack slot, with no change in time.
+
+A second loop in streamly has the same problem: a breadth first traversal
+whose queue of unboxed seeds is a chain of byte arrays. For every node, the
+loop jumps from the code that reads the next seed from the queue back to
+the code of the stream of its children. At that jump the linear allocator
+rotates seven loop values through a cycle of registers, with one of them in
+a stack slot (9.10.3):
+
+```
+add    $0x2,%r9
+mov    %r9,0x70(%rsp)
+mov    %rax,%r9
+mov    %rdi,%rax
+mov    %rcx,%rdi
+mov    %rbx,%rcx
+mov    %rsi,%rbx
+mov    %r8,%rsi
+mov    0x70(%rsp),%r8
+jmp    ...
+```
+
+The function that contains the whole loop has 32 instructions that access
+`%rsp` with the linear allocator and none with `-fregs-graph`. Time of the
+traversal of 10^6 nodes with 9.10.3, minimum of two runs:
+
+| Tree                             | default (linear) | `-fregs-graph` |
+|----------------------------------|------------------|----------------|
+| complete binary                  | 3.37 ms          | 2.27 ms        |
+| two paths                        | 3.48 ms          | 2.35 ms        |
+| path with one leaf at each node  | 4.13 ms          | 2.74 ms        |
+| path with 10 leaves at each node | 1.02 ms          | 0.69 ms        |
+| complete 1000-ary                | 0.67 ms          | 0.66 ms        |
+
+On the 1000-ary tree, the loop reads a seed once for every 1000 children,
+so it rarely makes the jump.
+
+`-fregs-graph` cannot be used as a workaround. In the same build, a
+traversal that keeps the seeds in one array and copies the array when it
+is full takes 1.62 ms against 0.68 ms on the 1000-ary tree, and 1.55 ms
+against 0.84 ms on the path with 10 leaves at each node.
+
+#12232 reports the same pattern in unicode-transforms with GHC 7.10.3 and
+8.0.1: an `if` that is never taken added a rotation of eight registers in a
+cycle, with one of them in the stack slot `0x90(%rsp)`, and made the loop
+70% slower. That issue reports the rotation and the moves that undo it;
+this one identifies the code that puts one value of the cycle in a stack
+slot, and has a reproducer that depends only on `base`.
+
+Possibly related: #13051 (loop-aware register allocation), #13094, #8048.
+
+----
+
+Notes before filing (not part of the issue):
+
+- Replace <repo-url> or drop that sentence; the code above is the whole
+  repro.
+- After filing, add a comment on #12232 that links to this issue.
+- I did not test 9.12 or a HEAD build; only the HEAD source of
+  JoinToTargets.hs (local checkout of 2026-09-30) was read.
+- The timings are from one VM without hardware counters; the store-forward
+  explanation follows from the instructions, not from measured counters.
+- The BFS case uses streamly-core at commit 5b3aeab22 of the local branch
+  tree-traversal-design-docs (`bfsUnfoldIterateUnbox`), not released. The
+  standalone program and its build script are in `streamly-bfs/`; the
+  benchmark times are from the `Data.Stream.LargeTree` benchmark suite,
+  `bfs/unbox` and `bfs/unbox-realloc-4k`, with the benchmark module
+  compiled with and without `-fregs-graph`.
