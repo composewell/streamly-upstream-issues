@@ -8,5 +8,6 @@ that affects streamly, without depending on streamly where possible. Its
 |---|---|
 | `ghc-9.14-fold-inline-regression` | GHC 9.14.1 does not inline a fold step and boxes its state |
 | `ghc-regalloc-cyclic-move` | The linear register allocator moves cyclic register shuffles at join points through a stack slot |
+| `ghc-liberate-case-blowup` | Liberate case copies of a fold loop multiply the work of SpecConstr |
 
 streamly records these issues in `docs/Developer/upstream-issues.md`.
