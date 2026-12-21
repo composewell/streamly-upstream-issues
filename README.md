@@ -10,5 +10,6 @@ that affects streamly, without depending on streamly where possible. Its
 | `ghc-regalloc-cyclic-move` | The linear register allocator moves cyclic register shuffles at join points through a stack slot |
 | `ghc-liberate-case-blowup` | Liberate case copies of a fold loop multiply the work of SpecConstr |
 | `fusion-plugin-join-point` | fusion-plugin does not fuse a `Fuse` type passed to a join point |
+| `ghc-local-inline-pragma-lost` | The INLINE pragma of a local function without a signature is lost in an unfolding |
 
 streamly records these issues in `docs/Developer/upstream-issues.md`.
