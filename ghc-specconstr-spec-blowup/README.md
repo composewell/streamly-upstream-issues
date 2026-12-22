@@ -106,13 +106,45 @@ With `-fno-liberate-case`, GHC 9.14.1 compiles case 1 to 5,844 terms after
 SpecConstr with 13 MB, and the fold takes 6.7 ms. A bang on `maxVal`
 (`-DSTRICT`) also keeps the program small (4,731 terms). However, the fold
 compiled by GHC 9.14.1 is still slower than the fold compiled by GHC 9.10.3
-(5.6 ms); this was not investigated further.
+(5.6 ms), see "Why the fold is slower with GHC 9.14.1".
 
 In cases 2 to 5, the loop is larger than `-fliberate-case-threshold`
 (default 2000), so liberate case does not copy it. With
 `-fliberate-case-threshold=10000`, GHC 9.14.1 copies the loop of case 2,
 which grows from 2,184 to 16,311 terms, and SpecConstr then needs more than
 the 600 MB heap limit of the script.
+
+### Why the fold is slower with GHC 9.14.1
+
+The inlining of `checkPair maxVal` also makes the fold of case 1 allocate.
+The equations of the step function return their `Step` through a shared join
+point, which holds the code that consumes the `Step`. With GHC 9.10.3, this
+join point only calls `checkPair`, so it is small, and GHC inlines it and
+eliminates the `Step`. With GHC 9.14.1, it contains the code of `checkPair`,
+so it is too large to inline. Every element then jumps to it with a newly
+allocated `Yield`.
+
+The following table shows the time and the allocation of the fold with
+`N = 1000`. The programs are compiled with
+`-opta-Wa,-mbranches-within-32B-boundaries`, because the alignment of the
+code changes the times on the Intel CPU that we used. So the times differ
+from the table in "Results".
+
+| Case 1 | 9.10.3 | 9.14.1 |
+|---|---|---|
+| flags of the script | 4.5 ms, 0.16 MB | 6.5 ms, 321 MB |
+| `-funfolding-use-threshold=2000` | 2.6 ms, 0.16 MB | 2.6 ms, 0.16 MB |
+
+With the larger threshold, GHC 9.14.1 inlines the join point, and the fold
+takes the same time with both compilers. fusion-plugin 0.2.8 with `Fuse`
+annotations on `Step`, `FStep` and the state types has the same effect with
+GHC 9.14.1 (2.6 ms, 0.16 MB).
+
+In case 2, the difference in time in "Results" comes from the alignment of
+the code. With the alignment flag, the fold takes 39 ms with GHC 9.10.3 and
+37 ms with GHC 9.14.1. It allocates with both compilers, 801 MB and
+1,764 MB. With fusion-plugin and GHC 9.14.1, it takes 21 ms and allocates
+0.17 MB.
 
 The combination of liberate case and SpecConstr also multiplies a fold loop
 in `../ghc-liberate-case-blowup`, with GHC 9.0.1 to 9.14.1. There the loop
