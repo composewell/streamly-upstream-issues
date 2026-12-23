@@ -22,13 +22,22 @@ Here is a base-only example, about 140 lines: <repo-url>/ghc-specconstr-spec-blo
 | `NoSpecConstr` list | 1,194 | 4.0 ms, 24 MB | 6.9 ms, 48 MB |
 | hand-written type | 6,523 | 0.6 ms, 0 MB | 9.3 ms, 47 MB |
 
-The hand-written type is our workaround. It has the first element outside the list:
+The hand-written type has the first element outside the list:
 
 ```haskell
 data Stack a = Nil | One a | More a (NoSpec [a])
 ```
 
-It gives the result that we want, but each such field needs a new type with its own push and pop functions, and the code no longer uses a plain list.
+For a single use, it gives the result that we want. However, each such field needs a new type with its own push and pop functions, and the code no longer uses a plain list.
+
+The copies also multiply when the interleaving is nested, because the loop of the inner use is copied for each shape of the stacks of the outer use. These are the compile times of a fold over nested interleavings in streamly, with GHC 9.10.3:
+
+| Stack of inner states | Nested twice | Nested three times |
+|---|---|---|
+| `NoSpecConstr` list | 1 s | 2 s |
+| hand-written type | 22 s | more than 55 s, stopped |
+
+For this reason, streamly now uses the `NoSpecConstr` list for this combinator, and accepts that interleaving two or three streams is slower.
 
 ## Proposal
 
@@ -49,6 +58,8 @@ In a call pattern, SpecConstr would look through at most `n` nested constructors
 - Only the constructors of the wrapped type count. In the example, these are `[]` and `(:)`. SpecConstr would specialize on the elements as it does now, so the state of the first inner stream can still be unboxed.
 - `SpecDepth 0 a` would not specialize on the field at all. It does what `NoSpecConstr` does today.
 - A field without the wrapper would behave as it does now.
+
+`SpecDepth` would not solve the problem of nested uses. With `n` greater than 0, I expect the copies to multiply as they do with the hand-written type, so a library would use a small `n` only where nesting is unlikely. It would let us choose the limit for each field, and try different limits, by changing a number instead of writing a new type.
 
 `SPEC` and `SpecDepth` do different things. `SPEC` is an argument that forces the specialization of a function, and `SpecDepth` limits the specialization on one field of its arguments.
 
