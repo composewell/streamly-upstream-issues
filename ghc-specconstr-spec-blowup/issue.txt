@@ -1,87 +1,62 @@
-Title: SpecConstr: a way to limit the specialization depth of one field (SpecDepth)
+Title: Please keep NoSpecConstr (or an equivalent): SPEC loops with a list in the state depend on it
 
 ---
 
-## Motivation
+## Summary
 
-In streamly, the loop of a stream fold takes a `SPEC` argument, so that SpecConstr specializes it on the state of the fused stream. This works very well for most states. However, some states contain a list, for example the states of the inner streams that we interleave. SpecConstr then copies the whole fused loop for each list length that it finds. A one-line fold over interleaved enumerations did not compile with GHC 9.10.3 and a heap of 700 MB.
+The comments in `GHC.Core.Opt.SpecConstr` say that `NoSpecConstr` is probably redundant now that `SPEC` exists, and list it for removal. It is not redundant for us. In streamly, we use both in the same loop: `SPEC` to specialize the loop on its state, and `NoSpecConstr` to exclude some fields of that state. Without `NoSpecConstr`, some small programs take very long to compile, or do not compile with a heap of 700 MB. Please keep it, or replace it with something that does the same. See also #19168.
 
-Today we can choose between two extremes for such a field:
+## Why SPEC is not enough
 
-- With `NoSpecConstr` on a newtype around the list, SpecConstr does not specialize on the list at all.
-- Without it, only `-fspec-constr-recursive` limits the copies. It limits the number of rounds for the whole loop, so a smaller value also removes copies that we need.
+The loop of a stream fold in streamly takes a `SPEC` argument, so that SpecConstr specializes it on the state of the fused stream. This works very well for most states. However, some states contain a list, for example the states of the inner streams that we interleave. SpecConstr then copies the whole fused loop for each list length that it finds, and `SPEC` removes the limits on the number of copies.
 
-Neither is what we want. The copies for very short lists are valuable, because they make the loop for two streams run without allocation. The copies for longer lists only increase the code size.
-
-Here is a base-only example, about 140 lines: <repo-url>/ghc-specconstr-spec-blowup (`Depth.hs`, run `./depth-run.sh`). It sums a million elements from interleaved enumerations. These are the results with GHC 9.14.1 and `-O2 -fspec-constr-recursive=16`. The full list of flags is in `depth-run.sh`.
-
-| Stack of inner states | Terms after SpecConstr | 2 streams | 1000 streams |
-|---|---|---|---|
-| list | 55,200 | 0.8 ms, 0 MB | 8.3 ms, 80 MB |
-| list, `-fspec-constr-recursive=3` | 1,151 | 6.3 ms, 68 MB | 8.1 ms, 80 MB |
-| `NoSpecConstr` list | 1,194 | 4.0 ms, 24 MB | 6.9 ms, 48 MB |
-| hand-written type | 6,523 | 0.6 ms, 0 MB | 9.3 ms, 47 MB |
-
-The hand-written type has the first element outside the list:
+We avoid this with a newtype:
 
 ```haskell
-data Stack a = Nil | One a | More a (NoSpec [a])
+{-# ANN type NoSpec NoSpecConstr #-}
+newtype NoSpec a = NoSpec a
+
+data State o i =
+      Outer o (NoSpec [i])
+    | Inner o i (NoSpec [i])
+    | Drain i (NoSpec [i]) (NoSpec [i])
 ```
 
-For a single use, it gives the result that we want. However, each such field needs a new type with its own push and pop functions, and the code no longer uses a plain list.
+SpecConstr still specializes the loop on the constructors of `State` and on the running stream `i`, but not on the lists.
 
-The copies also multiply when the interleaving is nested, because the loop of the inner use is copied for each shape of the stacks of the outer use. These are the compile times of a fold over nested interleavings in streamly, with GHC 9.10.3:
+These are the compile times of a fold over interleaved enumerations in streamly, with GHC 9.10.3 and a heap limit of 700 MB:
 
-| Stack of inner states | Nested twice | Nested three times |
-|---|---|---|
-| `NoSpecConstr` list | 1 s | 2 s |
-| hand-written type | 21 s | more than 120 s, stopped |
+| Lists in the state | One use | Nested twice | Nested three times |
+|---|---|---|---|
+| plain | 46 s | more than 55 s, stopped | not tried |
+| `NoSpecConstr` | 2 s | 2 s | 3 s |
 
-For this reason, streamly now uses the `NoSpecConstr` list for this combinator, and accepts that interleaving two or three streams is slower.
+The other options that we know do not give this result:
 
-## Proposal
+- `SPEC` forces the specialization of a function. It cannot exclude one field of an argument.
+- `-fspec-constr-recursive` limits the number of rounds for the whole loop. A smaller value also removes the copies that we need for the other fields.
+- Without `SPEC`, the loop is not reliably specialized on the rest of the state.
 
-Add a newtype to `GHC.Exts` that sets the limit for one field:
+## Reproducer
+
+A base-only example, about 140 lines: <repo-url>/ghc-specconstr-spec-blowup (`Depth.hs`, run `./depth-run.sh`). It sums a million elements from interleaved enumerations. These are the results with GHC 9.14.1 and `-O2 -fspec-constr-recursive=16`. The full list of flags is in `depth-run.sh`.
+
+| Lists in the state | Terms after SpecConstr | 2 streams | 1000 streams |
+|---|---|---|---|
+| plain | 55,200 | 0.8 ms, 0 MB | 8.3 ms, 80 MB |
+| plain, `-fspec-constr-recursive=3` | 1,151 | 6.3 ms, 68 MB | 8.1 ms, 80 MB |
+| `NoSpecConstr` | 1,194 | 4.0 ms, 24 MB | 6.9 ms, 48 MB |
+
+The copies make the loop for two streams faster, but they do not help with 1000 streams, and we cannot afford them in a library.
+
+## A possible extension
+
+This is optional, and much less important to us than keeping `NoSpecConstr`.
+
+`NoSpecConstr` excludes a type completely. A newtype with a depth could allow a few copies, for example for very short lists:
 
 ```haskell
 newtype SpecDepth (n :: Nat) a = SpecDepth a
-
-data State o i =
-      Outer o (SpecDepth 2 [i])
-    | Inner o i (SpecDepth 2 [i])
-    | Drain i (SpecDepth 2 [i]) (SpecDepth 2 [i])
 ```
 
-In a call pattern, SpecConstr would look through at most `n` nested constructors of the wrapped type, and use a variable for anything below that.
-
-- With `SpecDepth 2 [i]`, the possible patterns for the list are a variable, `[]`, `x : _`, `[x]` and `x : y : _`.
-- Only the constructors of the wrapped type count. In the example, these are `[]` and `(:)`. SpecConstr would specialize on the elements as it does now, so the state of the first inner stream can still be unboxed.
-- `SpecDepth 0 a` would not specialize on the field at all. It does what `NoSpecConstr` does today.
-- A field without the wrapper would behave as it does now.
-
-`SpecDepth` would not solve the problem of nested uses. To estimate its effect, I wrote stack types with one constructor for each pattern that a depth of 1 or 2 allows, and compiled the same loop with GHC 9.10.3. For example, these are the patterns for a depth of 2:
-
-```haskell
-data Stack a =
-      Unknown (NoSpec [a])     -- _
-    | Nil                      -- []
-    | One a                    -- [x]
-    | Cons a (NoSpec [a])      -- x : _
-    | Cons2 a a (NoSpec [a])   -- x : y : _
-```
-
-| Stack | 2 streams | 3 streams | Compile, one use | Nested twice | Nested three times |
-|---|---|---|---|---|---|
-| depth 0, `NoSpecConstr` list | 6.4 ms, 40 MB | 7.7 ms, 48 MB | 2 s | 2 s | 3 s |
-| depth 1 | 2.0 ms, 0 MB | 5.2 ms, 26 MB | 2 s | 8 s | 77 s |
-| depth 2 | 1.4 ms, 0 MB | 1.7 ms, 0 MB | 7 s | 78 s | more than 120 s, stopped |
-
-So a small depth is useful for a single use, but the copies multiply when the loop is nested. A library would use a depth greater than 0 only where nesting is unlikely. `SpecDepth` would let us choose the limit for each field, and try different limits, by changing a number instead of writing a new type.
-
-`SPEC` and `SpecDepth` do different things. `SPEC` is an argument that forces the specialization of a function, and `SpecDepth` limits the specialization on one field of its arguments.
-
-A newtype has no cost at run time, and the limit is in the type, so SpecConstr can find it in Core. `argToPat` already checks the type of a `Cast` for `NoSpecConstr` before it looks inside the cast. I think that it could read the depth at the same place and pass it down, but I have not tried to implement this.
-
-## NoSpecConstr
-
-The comments in `GHC.Core.Opt.SpecConstr` say that `NoSpecConstr` is probably redundant now that `SPEC` exists, and list it for removal. We depend on it for the reason above, see also #19168. `SpecDepth 0` could replace it. Please keep `NoSpecConstr` until there is such a replacement.
+SpecConstr would look through at most `n` nested constructors of the wrapped type, and `SpecDepth 0` would do what `NoSpecConstr` does. I estimated the effect with stack types that have one constructor for each pattern that the depth allows. A depth of 1 makes the loop for two streams about 3 times faster than `NoSpecConstr`. However, the copies multiply when the loop is nested. With a depth of 1, three nested uses take 77 s to compile instead of 3 s. So this would help only where nesting is unlikely, and the same result is possible today with a hand-written type.

@@ -130,8 +130,9 @@ sums a million elements in total.
   `NoSpecConstr` on the whole list, they take 1 s and 2 s, so streamly uses
   that. `Depth.hs` does not have a nested use.
 
-`issue.txt` is the text of a feature request for a newtype `SpecDepth n a`,
-which would limit the specialization on one field.
+`issue.txt` is the text of a GHC issue. It asks to keep `NoSpecConstr`, and
+mentions a newtype `SpecDepth n a`, which would limit the specialization on one
+field, as a possible extension.
 
 ## Problem 2: liberate case with GHC 9.14.1
 
