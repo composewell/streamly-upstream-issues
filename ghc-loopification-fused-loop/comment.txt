@@ -1,0 +1,60 @@
+Draft of a comment on https://gitlab.haskell.org/ghc/ghc/-/issues/14068
+
+---
+
+We hit this in streamly, and I think loopification in Core would fix it. Here is the case, with a base-only reproducer: <repo-url>
+
+A fused loop that fills an array became about 1.7 times slower (71 us to 121 us for 100k elements, GHC 9.14.1) after we enabled MonoLocalBinds in the library, a change that did not touch the code of the loop. The allocation did not change. In the fast version the loop is a join point, in the slow version it is a letrec function, even though all its self-calls are tail calls:
+
+letrec {
+  $wgo = \ a i x s ->
+    case ># x hi of {
+      __DEFAULT ->
+        case writeIntArray# a i x s of s1 { __DEFAULT ->
+        case <# (+# i 1#) n of {
+          __DEFAULT -> (# s1, Arr (Buf a) 0# (+# i 1#) #);
+          1# -> $wgo a (+# i 1#) (+# x 1#) s1
+        } };
+      1# -> (# s, ... #)
+    } } in
+case ># n 400# of {
+  __DEFAULT -> case newByteArray# .. of { (# s1, a #) ->
+               case $wgo a 0# lo s1 of { (# s2, r #) -> K1 } };
+  1# ->        case newPinnedByteArray# .. of { (# s1, a #) ->
+               case $wgo a 0# lo s1 of { (# s2, r #) -> K2 } }
+}
+
+(simplified, the actual Core is in the output of the script)
+
+The two outer calls are not tail calls, so $wgo cannot be a join point. The function form is slower for two reasons:
+
+- The exits allocate the result, so the heap check is at the entry of the function and runs for every element.
+- The free variables (hi, n) are read from the closure for every element.
+
+If the self-recursion were a joinrec inside $wgo, both would happen once per call. Demo.hs in the reproducer has this loop as it is and loopified by hand. Time for 100k elements, with -fproc-alignment=64 and -mbranches-within-32B-boundaries to control the code placement:
+
+            as written   loopified by hand
+9.10.3        86 us           57 us
+9.14.1        87 us           79 us
+
+For us the bigger problem is that the form of the loop is hard to predict. The loop comes from an INLINE function like this one:
+
+fold (Fold step begin final) (Stream ..) = do
+    res <- begin
+    case res of
+        Partial fs -> go fs state
+        Done b -> return b
+    where
+    go fs st = ...
+
+After inlining this in IO, the simplifier sees "case (go fs st |> co) s of K". In the same iteration it pushes K onto the call of go, before go has been eta-expanded to take the state token, so go is never seen as a join point. (#26422 is related.) If "begin" allocates an array, it has a pinned and an unpinned branch, and go ends up with two non-tail calls.
+
+What happens next depends on small details. In some programs liberate case copies the loop to each call site, and each copy becomes a join point there. In others it stays a function. The other program in the reproducer (Fusion.hs, FusionMain.hs) shows both outcomes. The only difference between its two variants is whether the start value comes from readIORef or from atomicModifyIORef'. In streamly, marking a wrapper INLINE [1] instead of INLINE was enough to change it.
+
+We can work around a single case, for example by not inlining the allocation function. But we cannot do that for library users, because a wrapper in their code can bring the problem back. Loopifying by hand is also not reliable: in a first version of Demo.hs, where the inner loop did not use the arguments of the outer function, GHC turned it back into a single letrec.
+
+With loopification the slow form would still be a function call, but the cost would be per call and not per element. As the description says, go would also no longer be recursive, so it could be inlined at the call sites.
+
+#27148 looks like the same problem in a sorting loop.
+
+Is there still interest in !9089? If it helps, we can test a rebased version on the streamly benchmarks.
