@@ -35,7 +35,7 @@ The copies also multiply when the interleaving is nested, because the loop of th
 | Stack of inner states | Nested twice | Nested three times |
 |---|---|---|
 | `NoSpecConstr` list | 1 s | 2 s |
-| hand-written type | 22 s | more than 55 s, stopped |
+| hand-written type | 21 s | more than 120 s, stopped |
 
 For this reason, streamly now uses the `NoSpecConstr` list for this combinator, and accepts that interleaving two or three streams is slower.
 
@@ -59,7 +59,24 @@ In a call pattern, SpecConstr would look through at most `n` nested constructors
 - `SpecDepth 0 a` would not specialize on the field at all. It does what `NoSpecConstr` does today.
 - A field without the wrapper would behave as it does now.
 
-`SpecDepth` would not solve the problem of nested uses. With `n` greater than 0, I expect the copies to multiply as they do with the hand-written type, so a library would use a small `n` only where nesting is unlikely. It would let us choose the limit for each field, and try different limits, by changing a number instead of writing a new type.
+`SpecDepth` would not solve the problem of nested uses. To estimate its effect, I wrote stack types with one constructor for each pattern that a depth of 1 or 2 allows, and compiled the same loop with GHC 9.10.3. For example, these are the patterns for a depth of 2:
+
+```haskell
+data Stack a =
+      Unknown (NoSpec [a])     -- _
+    | Nil                      -- []
+    | One a                    -- [x]
+    | Cons a (NoSpec [a])      -- x : _
+    | Cons2 a a (NoSpec [a])   -- x : y : _
+```
+
+| Stack | 2 streams | 3 streams | Compile, one use | Nested twice | Nested three times |
+|---|---|---|---|---|---|
+| depth 0, `NoSpecConstr` list | 6.4 ms, 40 MB | 7.7 ms, 48 MB | 2 s | 2 s | 3 s |
+| depth 1 | 2.0 ms, 0 MB | 5.2 ms, 26 MB | 2 s | 8 s | 77 s |
+| depth 2 | 1.4 ms, 0 MB | 1.7 ms, 0 MB | 7 s | 78 s | more than 120 s, stopped |
+
+So a small depth is useful for a single use, but the copies multiply when the loop is nested. A library would use a depth greater than 0 only where nesting is unlikely. `SpecDepth` would let us choose the limit for each field, and try different limits, by changing a number instead of writing a new type.
 
 `SPEC` and `SpecDepth` do different things. `SPEC` is an argument that forces the specialization of a function, and `SpecDepth` limits the specialization on one field of its arguments.
 

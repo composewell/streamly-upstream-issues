@@ -126,7 +126,7 @@ sums a million elements in total.
 * `HAND` keeps the useful copies and few others. However, it needs a new type
   with its own functions for each such field. Also, the copies multiply when
   the combinator is nested. In streamly, with GHC 9.10.3, two nested uses with
-  such a type take 22 s to compile, and three did not compile in 55 s. With
+  such a type take 21 s to compile, and three did not compile in 120 s. With
   `NoSpecConstr` on the whole list, they take 1 s and 2 s, so streamly uses
   that. `Depth.hs` does not have a nested use.
 
