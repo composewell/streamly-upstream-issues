@@ -1,0 +1,59 @@
+Title: SpecConstr: a way to limit the specialization depth of one field (SpecDepth)
+
+---
+
+## Motivation
+
+In streamly, the loop of a stream fold takes a `SPEC` argument, so that SpecConstr specializes it on the state of the fused stream. This works very well for most states. However, some states contain a list, for example the states of the inner streams that we interleave. SpecConstr then copies the whole fused loop for each list length that it finds. A one-line fold over interleaved enumerations did not compile with GHC 9.10.3 and a heap of 700 MB.
+
+Today we can choose between two extremes for such a field:
+
+- With `NoSpecConstr` on a newtype around the list, SpecConstr does not specialize on the list at all.
+- Without it, only `-fspec-constr-recursive` limits the copies. It limits the number of rounds for the whole loop, so a smaller value also removes copies that we need.
+
+Neither is what we want. The copies for very short lists are valuable, because they make the loop for two streams run without allocation. The copies for longer lists only increase the code size.
+
+Here is a base-only example, about 140 lines: <repo-url>/ghc-specconstr-spec-blowup (`Depth.hs`, run `./depth-run.sh`). It sums a million elements from interleaved enumerations. These are the results with GHC 9.14.1 and `-O2 -fspec-constr-recursive=16`. The full list of flags is in `depth-run.sh`.
+
+| Stack of inner states | Terms after SpecConstr | 2 streams | 1000 streams |
+|---|---|---|---|
+| list | 55,200 | 0.8 ms, 0 MB | 8.3 ms, 80 MB |
+| list, `-fspec-constr-recursive=3` | 1,151 | 6.3 ms, 68 MB | 8.1 ms, 80 MB |
+| `NoSpecConstr` list | 1,194 | 4.0 ms, 24 MB | 6.9 ms, 48 MB |
+| hand-written type | 6,523 | 0.6 ms, 0 MB | 9.3 ms, 47 MB |
+
+The hand-written type is our workaround. It has the first element outside the list:
+
+```haskell
+data Stack a = Nil | One a | More a (NoSpec [a])
+```
+
+It gives the result that we want, but each such field needs a new type with its own push and pop functions, and the code no longer uses a plain list.
+
+## Proposal
+
+Add a newtype to `GHC.Exts` that sets the limit for one field:
+
+```haskell
+newtype SpecDepth (n :: Nat) a = SpecDepth a
+
+data State o i =
+      Outer o (SpecDepth 2 [i])
+    | Inner o i (SpecDepth 2 [i])
+    | Drain i (SpecDepth 2 [i]) (SpecDepth 2 [i])
+```
+
+In a call pattern, SpecConstr would look through at most `n` nested constructors of the wrapped type, and use a variable for anything below that.
+
+- With `SpecDepth 2 [i]`, the possible patterns for the list are a variable, `[]`, `x : _`, `[x]` and `x : y : _`.
+- Only the constructors of the wrapped type count. In the example, these are `[]` and `(:)`. SpecConstr would specialize on the elements as it does now, so the state of the first inner stream can still be unboxed.
+- `SpecDepth 0 a` would not specialize on the field at all. It does what `NoSpecConstr` does today.
+- A field without the wrapper would behave as it does now.
+
+`SPEC` and `SpecDepth` do different things. `SPEC` is an argument that forces the specialization of a function, and `SpecDepth` limits the specialization on one field of its arguments.
+
+A newtype has no cost at run time, and the limit is in the type, so SpecConstr can find it in Core. `argToPat` already checks the type of a `Cast` for `NoSpecConstr` before it looks inside the cast. I think that it could read the depth at the same place and pass it down, but I have not tried to implement this.
+
+## NoSpecConstr
+
+The comments in `GHC.Core.Opt.SpecConstr` say that `NoSpecConstr` is probably redundant now that `SPEC` exists, and list it for removal. We depend on it for the reason above, see also #19168. `SpecDepth 0` could replace it. Please keep `NoSpecConstr` until there is such a replacement.

@@ -89,6 +89,46 @@ arguments of the loop.
 A limit on the number of specializations that also applies with `SPEC`
 would keep the size of these programs proportional to the size of the loop.
 
+## A depth limit for one field
+
+`Depth.hs` shows why a limit on one field of the state is useful. It is a fold
+over interleaved streams, modelled on `altBfsUnfoldEach` of streamly. The state
+of the loop has two stacks with the states of the inner streams that are not
+running. The macro selects the type of the stacks:
+
+| Macro | Stack |
+|---|---|
+| `LIST` | a list |
+| `NOSPEC` | a list in a newtype annotated with `NoSpecConstr` |
+| `HAND` | a type with separate constructors for zero and one element, and a `NoSpecConstr` list for the rest |
+
+```
+./depth-run.sh
+STACKS=LIST ./depth-run.sh -fspec-constr-recursive=3
+```
+
+The script uses `-funfolding-use-threshold=2000`, which here has the effect of
+fusion-plugin. The following table shows the results with GHC 9.14.1. Each fold
+sums a million elements in total.
+
+| Stack | After SpecConstr | 2 streams | 3 streams | 1000 streams |
+|---|---|---|---|---|
+| `LIST` | 55,200 terms | 0.8 ms, 0 MB | 0.5 ms, 0 MB | 8.3 ms, 80 MB |
+| `LIST`, `-fspec-constr-recursive=3` | 1,151 terms | 6.3 ms, 68 MB | 6.5 ms, 72 MB | 8.1 ms, 80 MB |
+| `NOSPEC` | 1,194 terms | 4.0 ms, 24 MB | 4.4 ms, 32 MB | 6.9 ms, 48 MB |
+| `HAND` | 6,523 terms | 0.6 ms, 0 MB | 2.5 ms, 16 MB | 9.3 ms, 47 MB |
+
+* With `LIST`, SpecConstr copies the loop for each pair of stack lengths that
+  it finds. The copies make the folds of two and three streams fast, but they
+  do not help with 1000 streams.
+* `-fspec-constr-recursive` applies to the whole loop, so a smaller value also
+  removes the copies that make the fold of two streams fast.
+* `HAND` keeps the useful copies and few others. However, it needs a new type
+  with its own functions for each such field.
+
+`issue.txt` is the text of a feature request for a newtype `SpecDepth n a`,
+which would limit the specialization on one field.
+
 ## Problem 2: liberate case with GHC 9.14.1
 
 In case 1, the fold `bench1` calls `mapM (checkPair maxVal)`, and `checkPair`
