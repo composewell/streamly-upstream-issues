@@ -81,11 +81,18 @@ The form of the loop also depends on the wrappers around the fold. A wrapper
 of `createWithOf emptyOf` marked `INLINE` gives a join point, and the same
 wrapper marked `INLINE [1]` gives a function.
 
-Two changes of the allocation function `MutByteArray.new`, which is marked
-`INLINE`, were tried:
+GHC 9.10.3 shows the same: with `MonoLocalBinds`, `createOf` takes 123 us
+with the inlined allocation and 70 us with the workaround below.
 
-* `NOINLINE`: all the `createOf` benchmarks take the same time as before
-  `MonoLocalBinds`, also with an `INLINE [1]` wrapper. However, creating
-  arrays of one element each takes 16 to 20 percent longer.
-* `INLINE [0]`: small arrays take the same time as before. However,
-  `createOf . intFromTo` takes 105 us instead of 80 us.
+The workaround in streamly is to mark the allocation function
+`MutByteArray.new` `INLINE [0]` instead of `INLINE`, so that its two branches
+are visible only in the last phase. With GHC 9.10.3, all the `createOf`
+benchmarks then take about 70 us. With GHC 9.14.1 they take the same time as
+before `MonoLocalBinds`, except `createOf . intFromTo`, which takes 105 us
+instead of 80 us. This does not work for all programs. In a variant of
+`Fusion.hs` with `INLINE [0]` on its allocation function, the loop is a join
+point with GHC 9.14.1, but it is a function with GHC 9.10.3.
+
+`NOINLINE` was also tried. With GHC 9.14.1 it makes all these benchmarks as
+fast as before, also with an `INLINE [1]` wrapper. However, creating arrays of
+one element each takes 16 to 20 percent longer.
