@@ -24,12 +24,12 @@ data State o i =
 
 SpecConstr still specializes the loop on the constructors of `State` and on the running stream `i`, but not on the lists.
 
-These are the compile times of a fold over interleaved enumerations in streamly, with GHC 9.10.3 and a heap limit of 700 MB:
+The reproducer below has a fold over interleaved enumerations with such a state. These are the compile time and the size of the program after SpecConstr, with GHC 9.14.1 and a heap limit of 600 MB:
 
 | Lists in the state | One use | Nested twice | Nested three times |
 |---|---|---|---|
-| plain | 46 s | more than 55 s, stopped | not tried |
-| `NoSpecConstr` | 2 s | 2 s | 3 s |
+| plain | 23 s, 85,156 terms | 59 s, 131,621 terms | heap overflow |
+| `NoSpecConstr` | < 1 s, 1,504 terms | < 1 s, 2,056 terms | < 1 s, 2,656 terms |
 
 The other options that we know do not give this result:
 
@@ -39,13 +39,15 @@ The other options that we know do not give this result:
 
 ## Reproducer
 
-A base-only example, about 140 lines: <repo-url>/ghc-specconstr-spec-blowup (`Depth.hs`, run `./depth-run.sh`). It sums a million elements from interleaved enumerations. These are the results with GHC 9.14.1 and `-O2 -fspec-constr-recursive=16`. The full list of flags is in `depth-run.sh`.
+A base-only example, about 220 lines: <repo-url>/ghc-specconstr-spec-blowup (`Depth.hs`). `NESTS="1 2 3" ./depth-run.sh` compiles and runs all the cases. The flags are `-O2 -fspec-constr-recursive=16` and a few others, see `depth-run.sh`.
 
-| Lists in the state | Terms after SpecConstr | 2 streams | 1000 streams |
-|---|---|---|---|
-| plain | 55,200 | 0.8 ms, 0 MB | 8.3 ms, 80 MB |
-| plain, `-fspec-constr-recursive=3` | 1,151 | 6.3 ms, 68 MB | 8.1 ms, 80 MB |
-| `NoSpecConstr` | 1,194 | 4.0 ms, 24 MB | 6.9 ms, 48 MB |
+These are the times of a fold of a million elements in total, with one use:
+
+| Lists in the state | 2 streams | 1000 streams |
+|---|---|---|
+| plain | 1.4 ms, 0 MB | 12.5 ms, 104 MB |
+| plain, `-fspec-constr-recursive=3` | 9.6 ms, 92 MB | 12.5 ms, 104 MB |
+| `NoSpecConstr` | 6.6 ms, 44 MB | 11.7 ms, 71 MB |
 
 The copies make the loop for two streams faster, but they do not help with 1000 streams, and we cannot afford them in a library.
 
@@ -59,4 +61,4 @@ This is optional, and much less important to us than keeping `NoSpecConstr`.
 newtype SpecDepth (n :: Nat) a = SpecDepth a
 ```
 
-SpecConstr would look through at most `n` nested constructors of the wrapped type, and `SpecDepth 0` would do what `NoSpecConstr` does. I estimated the effect with stack types that have one constructor for each pattern that the depth allows. A depth of 1 makes the loop for two streams about 3 times faster than `NoSpecConstr`. However, the copies multiply when the loop is nested. With a depth of 1, three nested uses take 77 s to compile instead of 3 s. So this would help only where nesting is unlikely, and the same result is possible today with a hand-written type.
+SpecConstr would look through at most `n` nested constructors of the wrapped type, and `SpecDepth 0` would do what `NoSpecConstr` does. I estimated the effect in streamly, with GHC 9.10.3, with stack types that have one constructor for each pattern that the depth allows. A depth of 1 makes the loop for two streams about 3 times faster than `NoSpecConstr`. However, the copies multiply when the loop is nested. With a depth of 1, three nested uses take 77 s to compile instead of 3 s. So this would help only where nesting is unlikely, and the same result is possible today with a hand-written type.

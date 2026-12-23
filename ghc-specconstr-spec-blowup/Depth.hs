@@ -1,14 +1,19 @@
 -- A fold over interleaved streams, modelled on streamly's altBfsUnfoldEach.
 -- The loop keeps the states of the inner streams that are not running in two
--- stacks. The macros LIST, NOSPEC and HAND select the type of the stack, see
+-- stacks. The macros LIST, NOSPEC and HAND select the type of the stack, and
+-- the macro NEST (1, 2 or 3) is the number of nested interleavings, see
 -- "A depth limit for one field" in README.md.
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE CPP #-}
-module Depth (interleaveSum) where
+module Depth (interleaveSum, nesting) where
 
 import GHC.Exts (SPEC(..))
 #ifndef LIST
 import GHC.Exts (SpecConstrAnnotation(..))
+#endif
+
+#ifndef NEST
+#define NEST 1
 #endif
 
 ------------------------------------------------------------------------------
@@ -90,23 +95,27 @@ data State o i =
     -- The streams yet to run in this round, and those that have run.
     | Drain i (Stack i) (Stack i)
 
-{-# INLINE step #-}
-step :: Int -> State Enum' Enum' -> Step (State Enum' Enum') Int
-step n (Outer o ls) =
-    case enumStep o of
-        Yield a o1 -> Skip (Inner o1 (Init a (a + n)) ls)
+-- | The step of the interleaved streams, from the step of the outer stream,
+-- the function that starts an inner stream, and the step of the inner streams.
+{-# INLINE interleave #-}
+interleave ::
+    (o -> Step o a) -> (a -> i) -> (i -> Step i b)
+    -> State o i -> Step (State o i) b
+interleave ostep inject _ (Outer o ls) =
+    case ostep o of
+        Yield a o1 -> Skip (Inner o1 (inject a) ls)
         Skip o1 -> Skip (Outer o1 ls)
         Stop ->
             case pop ls of
                 Nothing -> Stop
                 Just (i, ls1) -> Skip (Drain i ls1 empty)
-step _ (Inner o i ls) =
-    case enumStep i of
+interleave _ _ istep (Inner o i ls) =
+    case istep i of
         Yield x s -> Yield x (Outer o (push s ls))
         Skip s -> Skip (Inner o s ls)
         Stop -> Skip (Outer o ls)
-step _ (Drain i ls rs) =
-    case enumStep i of
+interleave _ _ istep (Drain i ls rs) =
+    case istep i of
         Yield x s ->
             Yield x $
                 case pop ls of
@@ -121,16 +130,95 @@ step _ (Drain i ls rs) =
                         Just (l, rs1) -> Skip (Drain l rs1 empty)
                         Nothing -> Stop
 
--- | The sum of k interleaved enumerations of n + 1 numbers each.
+------------------------------------------------------------------------------
+-- The nesting
+------------------------------------------------------------------------------
+
+-- | An enumeration that also carries the element of the outer stream.
+data Carry a = Carry a Enum'
+
+{-# INLINE carryStep #-}
+carryStep :: Carry a -> Step (Carry a) (a, Int)
+carryStep (Carry a e) =
+    case enumStep e of
+        Yield x e1 -> Yield (a, x) (Carry a e1)
+        Skip e1 -> Skip (Carry a e1)
+        Stop -> Stop
+
+-- | Pair each element of a stream with the numbers from 1 to n, and interleave
+-- the streams of pairs. With nested uses, the elements are nested pairs, as in
+-- a search for the solutions of an equation.
+{-# INLINE expand #-}
+expand ::
+    Int -> (o -> Step o a)
+    -> State o (Carry a) -> Step (State o (Carry a)) (a, Int)
+expand n ostep = interleave ostep (\a -> Carry a (Init 1 n)) carryStep
+
+#if NEST == 1
+type Elem = (Int, Int)
+type Nested = State Enum' (Carry Int)
+
+{-# INLINE start #-}
+start :: Enum' -> Nested
+start o = Outer o empty
+
+{-# INLINE step #-}
+step :: Int -> Nested -> Step Nested Elem
+step n = expand n enumStep
+
+{-# INLINE total #-}
+total :: Elem -> Int
+total (a, b) = a + b
+#elif NEST == 2
+type Elem = ((Int, Int), Int)
+type Nested = State (State Enum' (Carry Int)) (Carry (Int, Int))
+
+{-# INLINE start #-}
+start :: Enum' -> Nested
+start o = Outer (Outer o empty) empty
+
+{-# INLINE step #-}
+step :: Int -> Nested -> Step Nested Elem
+step n = expand n (expand n enumStep)
+
+{-# INLINE total #-}
+total :: Elem -> Int
+total ((a, b), c) = a + b + c
+#else
+type Elem = (((Int, Int), Int), Int)
+type Nested =
+    State
+        (State (State Enum' (Carry Int)) (Carry (Int, Int)))
+        (Carry ((Int, Int), Int))
+
+{-# INLINE start #-}
+start :: Enum' -> Nested
+start o = Outer (Outer (Outer o empty) empty) empty
+
+{-# INLINE step #-}
+step :: Int -> Nested -> Step Nested Elem
+step n = expand n (expand n (expand n enumStep))
+
+{-# INLINE total #-}
+total :: Elem -> Int
+total (((a, b), c), d) = a + b + c + d
+#endif
+
+-- | The number of nested uses of 'interleave'.
+nesting :: Int
+nesting = NEST
+
+-- | The sum of all the numbers in the interleaved pairs. Start with the
+-- numbers from 1 to k, and 'expand' them as many times as 'nesting'.
 {-# NOINLINE interleaveSum #-}
 interleaveSum :: Int -> Int -> IO Int
-interleaveSum k n = go SPEC 0 (Outer (Init 1 k) empty)
+interleaveSum k n = go SPEC 0 (start (Init 1 k))
 
     where
 
-    go :: SPEC -> Int -> State Enum' Enum' -> IO Int
+    go :: SPEC -> Int -> Nested -> IO Int
     go !_ !acc st =
         case step n st of
-            Yield x s -> go SPEC (acc + x) s
+            Yield x s -> go SPEC (acc + total x) s
             Skip s -> go SPEC acc s
             Stop -> return acc

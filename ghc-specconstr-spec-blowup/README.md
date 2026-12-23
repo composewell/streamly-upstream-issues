@@ -102,33 +102,46 @@ running. The macro selects the type of the stacks:
 | `NOSPEC` | a list in a newtype annotated with `NoSpecConstr` |
 | `HAND` | a type with separate constructors for zero and one element, and a `NoSpecConstr` list for the rest |
 
+Each inner stream pairs an element of the outer stream with the numbers from 1
+to n. The macro `NEST` is the number of nested uses, so with 2 or 3 the outer
+stream is itself interleaved.
+
 ```
 ./depth-run.sh
+NESTS="1 2 3" ./depth-run.sh
 STACKS=LIST ./depth-run.sh -fspec-constr-recursive=3
 ```
 
 The script uses `-funfolding-use-threshold=2000`, which here has the effect of
-fusion-plugin. The following table shows the results with GHC 9.14.1. Each fold
-sums a million elements in total.
+fusion-plugin, and limits the heap of the compiler to 600 MB. These are the
+compile time and the size of the program after SpecConstr with GHC 9.14.1:
 
-| Stack | After SpecConstr | 2 streams | 3 streams | 1000 streams |
-|---|---|---|---|---|
-| `LIST` | 55,200 terms | 0.8 ms, 0 MB | 0.5 ms, 0 MB | 8.3 ms, 80 MB |
-| `LIST`, `-fspec-constr-recursive=3` | 1,151 terms | 6.3 ms, 68 MB | 6.5 ms, 72 MB | 8.1 ms, 80 MB |
-| `NOSPEC` | 1,194 terms | 4.0 ms, 24 MB | 4.4 ms, 32 MB | 6.9 ms, 48 MB |
-| `HAND` | 6,523 terms | 0.6 ms, 0 MB | 2.5 ms, 16 MB | 9.3 ms, 47 MB |
+| Stack | One use | Nested twice | Nested three times |
+|---|---|---|---|
+| `LIST` | 23 s, 85,156 terms | 59 s, 131,621 terms | heap overflow |
+| `NOSPEC` | < 1 s, 1,504 terms | < 1 s, 2,056 terms | < 1 s, 2,656 terms |
+| `HAND` | 1 s, 9,838 terms | 3 s, 13,934 terms | 3 s, 18,356 terms |
+
+These are the times of a fold of a million elements in total, with one use:
+
+| Stack | 2 streams | 3 streams | 1000 streams |
+|---|---|---|---|
+| `LIST` | 1.4 ms, 0 MB | 1.0 ms, 0 MB | 12.5 ms, 104 MB |
+| `LIST`, `-fspec-constr-recursive=3` | 9.6 ms, 92 MB | 9.8 ms, 96 MB | 12.5 ms, 104 MB |
+| `NOSPEC` | 6.6 ms, 44 MB | 7.7 ms, 53 MB | 11.7 ms, 71 MB |
+| `HAND` | 1.3 ms, 0 MB | 4.6 ms, 29 MB | 15.4 ms, 87 MB |
 
 * With `LIST`, SpecConstr copies the loop for each pair of stack lengths that
   it finds. The copies make the folds of two and three streams fast, but they
   do not help with 1000 streams.
 * `-fspec-constr-recursive` applies to the whole loop, so a smaller value also
   removes the copies that make the fold of two streams fast.
-* `HAND` keeps the useful copies and few others. However, it needs a new type
-  with its own functions for each such field. Also, the copies multiply when
-  the combinator is nested. In streamly, with GHC 9.10.3, two nested uses with
-  such a type take 21 s to compile, and three did not compile in 120 s. With
-  `NoSpecConstr` on the whole list, they take 1 s and 2 s, so streamly uses
-  that. `Depth.hs` does not have a nested use.
+* `HAND` keeps the useful copies and few others, but it needs a new type with
+  its own functions for each such field. In this example, each nested use adds
+  about the same number of copies. In streamly, the copies multiply. With GHC
+  9.10.3, two nested uses with such a type take 21 s to compile there, and three
+  did not compile in 120 s. With `NoSpecConstr` on the whole list, they take
+  2 s and 3 s, so streamly uses that.
 
 `issue.txt` is the text of a GHC issue. It asks to keep `NoSpecConstr`, and
 mentions a newtype `SpecDepth n a`, which would limit the specialization on one
